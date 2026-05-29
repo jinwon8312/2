@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>바운스 배틀 게임</title>
+    <style>
+        body, html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background-color: #f0f0f0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
+        canvas { display: block; width: 100%; height: 100%; }
+        
+        #uiLayer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: flex; flex-direction: column; justify-content: center; align-items: center; background: rgba(255, 255, 255, 0.85); z-index: 10; }
+        
+        .panel { text-align: center; background: white; padding: 30px; border-radius: 15px; box-shadow: 0 10px 20px rgba(0,0,0,0.2); }
+        h1 { margin-top: 0; color: #333; }
+        
+        .selectors { display: flex; justify-content: space-around; width: 100%; margin: 20px 0; gap: 20px; }
+        .selector { display: flex; flex-direction: column; }
+        select { padding: 10px; font-size: 16px; border-radius: 8px; border: 1px solid #ccc; outline: none; }
+        
+        button { padding: 15px 30px; font-size: 20px; font-weight: bold; color: white; background-color: #ff4757; border: none; border-radius: 10px; cursor: pointer; box-shadow: 0 5px 0 #ff0000; transition: transform 0.1s, box-shadow 0.1s; }
+        button:active { transform: translateY(5px); box-shadow: 0 0 0 #ff0000; }
+
+        #gameOverLayer { display: none; position: absolute; top: 0; left: 0; width: 100%; height: 100%; flex-direction: column; justify-content: center; align-items: center; background: rgba(0, 0, 0, 0.8); z-index: 20; color: white; }
+        #winnerText { font-size: 32px; font-weight: bold; margin-bottom: 30px; }
+    </style>
+</head>
+<body>
+
+    <div id="uiLayer">
+        <div class="panel">
+            <h1>바운스 배틀</h1>
+            <button id="startBtn">게임 시작</button>
+            <div class="selectors">
+                <div class="selector">
+                    <label>캐릭터 1</label>
+                    <select id="char1">
+                        <option value="black">검정 동그라미</option>
+                        <option value="blue">파랑 동그라미</option>
+                        <option value="yellow">노랑 동그라미</option>
+                    </select>
+                </div>
+                <div class="selector">
+                    <label>캐릭터 2</label>
+                    <select id="char2">
+                        <option value="black">검정 동그라미</option>
+                        <option value="blue">파랑 동그라미</option>
+                        <option value="yellow">노랑 동그라미</option>
+                    </select>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="gameOverLayer">
+        <div id="winnerText"></div>
+        <button id="backBtn">돌아가기</button>
+    </div>
+
+    <canvas id="gameCanvas"></canvas>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        let width = canvas.width = window.innerWidth;
+        let height = canvas.height = window.innerHeight;
+
+        const uiLayer = document.getElementById('uiLayer');
+        const gameOverLayer = document.getElementById('gameOverLayer');
+        const startBtn = document.getElementById('startBtn');
+        const backBtn = document.getElementById('backBtn');
+        const winnerText = document.getElementById('winnerText');
+
+        // 게임 상태 관리
+        let isPlaying = false;
+        let entities = [];
+        let lasers = [];
+        let lastTime = 0;
+        let baseSpeed = width * 0.25; // 초당 이동 픽셀 (화면 비율에 맞춤)
+
+        window.addEventListener('resize', () => {
+            width = canvas.width = window.innerWidth;
+            height = canvas.height = window.innerHeight;
+            baseSpeed = width * 0.25;
+        });
+
+        // 유틸리티 함수: 원 충돌 감지
+        function checkCollision(e1, e2) {
+            let dx = e1.x - e2.x;
+            let dy = e1.y - e2.y;
+            let dist = Math.sqrt(dx * dx + dy * dy);
+            return dist < e1.radius + e2.radius;
+        }
+
+        // 유틸리티 함수: 충돌 반사 처리
+        function resolveCollision(e1, e2) {
+            let dx = e1.x - e2.x;
+            let dy = e1.y - e2.y;
+            let dist = Math.sqrt(dx * dx + dy * dy);
+            
+            if (dist === 0) return; // 겹침 방지
+
+            // 위치 보정 (서로 밀어내기)
+            let overlap = (e1.radius + e2.radius - dist) / 2;
+            let nx = dx / dist;
+            let ny = dy / dist;
+            
+            e1.x += nx * overlap;
+            e1.y += ny * overlap;
+            e2.x -= nx * overlap;
+            e2.y -= ny * overlap;
+
+            // 속도 교환 (단순 탄성 충돌)
+            let tempVx = e1.vx;
+            let tempVy = e1.vy;
+            e1.vx = e2.vx;
+            e1.vy = e2.vy;
+            e2.vx = tempVx;
+            e2.vy = tempVy;
+
+            // 데미지 기믹 (노랑이 뱉어낸 디버프 상태일 때 충돌 데미지)
+            if (e1.spitDebuff > 0) e1.takeDamage(10);
+            if (e2.spitDebuff > 0) e2.takeDamage(10);
+        }
+
+        // --- 캐릭터 기본 클래스 ---
+        class Entity {
+            constructor(x, y, radius, color, maxHp, speedMult, name, team) {
+                this.x = x;
+                this.y = y;
+                this.radius = radius;
+                this.color = color;
+                this.hp = maxHp;
+                this.maxHp = maxHp;
+                this.name = name;
+                this.team = team; // 1 or 2
+                this.isDead = false;
+                
+                let angle = Math.random() * Math.PI * 2;
+                let speed = baseSpeed * speedMult;
+                this.vx = Math.cos(angle) * speed;
+                this.vy = Math.sin(angle) * speed;
+
+                this.spitDebuff = 0; // 노랑이의 스킬로 인한 디버프 시간
+                this.isInvisible = false; // 먹혔을 때 숨김 처리
+            }
+
+            takeDamage(amount) {
+                this.hp -= amount;
+                if (this.hp <= 0) {
+                    this.hp = 0;
+                    this.isDead = true;
+                    if (this.onDeath) this.onDeath();
+                }
+            }
+
+            update(dt) {
+                if (this.isInvisible || this.isDead) return;
+
+                // 스핏 디버프 감소
+                if (this.spitDebuff > 0) {
+                    this.spitDebuff -= dt * 1000;
+                    if (this.spitDebuff <= 0) {
+                        // 디버프가 끝나면 속도를 원래대로 (2배 감소)
+                        this.vx /= 2;
+                        this.vy /= 2;
+                        this.spitDebuff = 0;
+                    }
+                }
+
+                // 이동 로직
+                this.x += this.vx * dt;
+                this.y += this.vy * dt;
+
+                // 벽 충돌 (튕기기)
+                let hitWall = false;
+                if (this.x - this.radius < 0) { this.x = this.radius; this.vx *= -1; hitWall = true; }
+                if (this.x + this.radius > width) { this.x = width - this.radius; this.vx *= -1; hitWall = true; }
+                if (this.y - this.radius < 0) { this.y = this.radius; this.vy *= -1; hitWall = true; }
+                if (this.y + this.radius > height) { this.y = height - this.radius; this.vy *= -1; hitWall = true; }
+
+                if (hitWall && this.spitDebuff > 0) {
+                    this.takeDamage(10);
+                }
+            }
+
+            draw(ctx) {
+                if (this.isInvisible || this.isDead) return;
+                
+                // 디버프 상태면 테두리 깜빡임
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+                ctx.fillStyle = this.color;
+                ctx.fill();
+                
+                if (this.spitDebuff > 0) {
+                    ctx.lineWidth = 4;
+                    ctx.strokeStyle = (Math.floor(Date.now() / 100) % 2 === 0) ? 'red' : 'white';
+                    ctx.stroke();
+                }
+
+                // 체력바 그리기
+                ctx.fillStyle = 'red';
+                ctx.fillRect(this.x - 20, this.y - this.radius - 15, 40, 5);
+                ctx.fillStyle = 'lime';
+                ctx.fillRect(this.x - 20, this.y - this.radius - 15, 40 * (this.hp / this.maxHp), 5);
+                
+                // 팀 표시 (P1/P2)
+                ctx.fillStyle = 'white';
+                ctx.font = '12px Arial';
+                ctx.textAlign = 'center';
+                ctx.fillText(`P${this.team}`, this.x, this.y + 4);
+            }
+        }
+
+        // --- 검정 동그라미 ---
+        class BlackCircle extends Entity {
+            constructor(x, y, team) {
+                super(x, y, 25, 'black', 150, 1.0, '검정', team);
+                this.skillTimer = 5; // 5초마다 레이저
+            }
+            update(dt) {
+                super.update(dt);
+                if (this.isInvisible || this.isDead) return;
+
+                this.skillTimer -= dt;
+                if (this.skillTimer <= 0) {
+                    this.skillTimer = 5;
+                    this.fireLaser();
+                }
+            }
+            fireLaser() {
+                // 적을 향해 레이저 발사
+                let target = entities.find(e => e.team !== this.team && !e.isInvisible && e !== this && e.name !== '미니언');
+                if(!target) target = entities.find(e => e.team !== this.team && !e.isInvisible); // 없으면 미니언이라도
+                
+                let dirX = target ? target.x - this.x : Math.cos(Math.random()*Math.PI*2);
+                let dirY = target ? target.y - this.y : Math.sin(Math.random()*Math.PI*2);
+                let len = Math.sqrt(dirX*dirX + dirY*dirY);
+                
+                // 레이저 생성 (튕기는 빠른 투사체로 구현)
+                lasers.push({
+                    x: this.x, y: this.y,
+                    vx: (dirX / len) * (baseSpeed * 4), // 매우 빠름
+                    vy: (dirY / len) * (baseSpeed * 4),
+                    radius: 10,
+                    life: 2.0, // 2초 지속
+                    ownerTeam: this.team,
+                    hitTargets: new Map() // 대상별 마지막 데미지 시간 기록
+                });
+            }
+        }
+
+        // --- 파랑 동그라미 ---
+        class BlueCircle extends Entity {
+            constructor(x, y, team) {
+                super(x, y, 25, 'blue', 100, 1.0, '파랑', team);
+                this.skillTimer = 6;
+            }
+            update(dt) {
+                super.update(dt);
+                if (this.isInvisible || this.isDead) return;
+
+                this.skillTimer -= dt;
+                if (this.skillTimer <= 0) {
+                    this.skillTimer = 6;
+                    this.summonMinion();
+                }
+            }
+            summonMinion() {
+                let minion = new Entity(this.x, this.y, 12, '#4d4dff', 20, 1.2, '미니언', this.team);
+                minion.isMinion = true;
+                minion.onDeath = () => {
+                    if (!this.isDead) {
+                        this.hp = Math.min(this.hp + 30, this.maxHp);
+                    }
+                };
+                entities.push(minion);
+            }
+        }
+
+        // --- 노랑 동그라미 ---
+        class YellowCircle extends Entity {
+            constructor(x, y, team) {
+                super(x, y, 25, 'gold', 200, 1.3, '노랑', team); // 1.3배 빠름
+                this.skillTimer = 8;
+                this.eatingTarget = null;
+                this.eatTimeLeft = 0;
+            }
+            update(dt) {
+                super.update(dt);
+                if (this.isDead) return;
+
+                if (this.eatingTarget) {
+                    this.eatTimeLeft -= dt;
+                    // 먹은 적을 자신 위치에 고정
+                    this.eatingTarget.x = this.x;
+                    this.eatingTarget.y = this.y;
+                    
+                    if (this.eatTimeLeft <= 0) {
+                        // 뱉기
+                        this.eatingTarget.isInvisible = false;
+                        this.eatingTarget.spitDebuff = 3000; // 3초 디버프
+                        // 기본속도보다 2배 빠르게 (현재 속도 방향 유지하되 스피드 증가)
+                        let speed = Math.sqrt(this.eatingTarget.vx**2 + this.eatingTarget.vy**2);
+                        if(speed > 0) {
+                            this.eatingTarget.vx = (this.eatingTarget.vx / speed) * (baseSpeed * 2);
+                            this.eatingTarget.vy = (this.eatingTarget.vy / speed) * (baseSpeed * 2);
+                        }
+                        this.eatingTarget = null;
+                    }
+                } else {
+                    this.skillTimer -= dt;
+                    if (this.skillTimer <= 0) {
+                        // 스킬 장전 완료 (다음 충돌 시 먹음)
+                        this.canEat = true;
+                    }
+                }
+            }
+            
+            tryEat(target) {
+                if (this.canEat && !this.eatingTarget && target.name !== '미니언') {
+                    this.canEat = false;
+                    this.skillTimer = 8;
+                    this.eatingTarget = target;
+                    this.eatTimeLeft = 2.0; // 2초간 먹음
+                    target.isInvisible = true; // 화면에서 숨김 및 물리 무시
+                    return true;
+                }
+                return false;
+            }
+        }
+
+
+        // --- 게임 루프 및 엔진 ---
+        function startGame() {
+            uiLayer.style.display = 'none';
+            gameOverLayer.style.display = 'none';
+            entities = [];
+            lasers = [];
+            
+            const type1 = document.getElementById('char1').value;
+            const type2 = document.getElementById('char2').value;
+
+            // P1 생성 (왼쪽)
+            entities.push(createCharacter(type1, width * 0.2, height / 2, 1));
+            // P2 생성 (오른쪽)
+            entities.push(createCharacter(type2, width * 0.8, height / 2, 2));
+
+            isPlaying = true;
+            lastTime = performance.now();
+            requestAnimationFrame(gameLoop);
+        }
+
+        function createCharacter(type, x, y, team) {
+            if (type === 'black') return new BlackCircle(x, y, team);
+            if (type === 'blue') return new BlueCircle(x, y, team);
+            if (type === 'yellow') return new YellowCircle(x, y, team);
+        }
+
+        function gameLoop(timestamp) {
+            if (!isPlaying) return;
+            
+            let dt = (timestamp - lastTime) / 1000;
+            lastTime = timestamp;
+
+            updatePhysics(dt);
+            drawRender();
+
+            checkWinCondition();
+
+            if (isPlaying) {
+                requestAnimationFrame(gameLoop);
+            }
+        }
+
+        function updatePhysics(dt) {
+            // 레이저 업데이트 (블랙 동그라미 스킬)
+            for (let i = lasers.length - 1; i >= 0; i--) {
+                let l = lasers[i];
+                l.life -= dt;
+                if (l.life <= 0) {
+                    lasers.splice(i, 1);
+                    continue;
+                }
+                l.x += l.vx * dt;
+                l.y += l.vy * dt;
+
+                // 레이저 벽 반사
+                if (l.x < 0 || l.x > width) l.vx *= -1;
+                if (l.y < 0 || l.y > height) l.vy *= -1;
+
+                // 레이저 데미지 판정 (0.5초마다 10 데미지)
+                let now = performance.now();
+                entities.forEach(e => {
+                    if (!e.isDead && !e.isInvisible && e.team !== l.ownerTeam) {
+                        let dx = l.x - e.x, dy = l.y - e.y;
+                        if (Math.sqrt(dx*dx + dy*dy) < l.radius + e.radius) {
+                            let lastHit = l.hitTargets.get(e) || 0;
+                            if (now - lastHit >= 500) { // 0.5초(500ms) 쿨타임
+                                e.takeDamage(10);
+                                l.hitTargets.set(e, now);
+                            }
+                        }
+                    }
+                });
+            }
+
+            // 캐릭터/미니언 업데이트
+            entities.forEach(e => e.update(dt));
+
+            // 충돌 처리 (O(N^2) 이지만 객체가 적어 괜찮음)
+            for (let i = 0; i < entities.length; i++) {
+                for (let j = i + 1; j < entities.length; j++) {
+                    let e1 = entities[i];
+                    let e2 = entities[j];
+
+                    if (e1.isDead || e2.isDead || e1.isInvisible || e2.isInvisible) continue;
+
+                    if (checkCollision(e1, e2)) {
+                        // 노랑 동그라미의 먹기 스킬 처리
+                        let eaten = false;
+                        if (e1 instanceof YellowCircle && e1.team !== e2.team) eaten = e1.tryEat(e2);
+                        if (!eaten && e2 instanceof YellowCircle && e2.team !== e1.team) eaten = e2.tryEat(e1);
+
+                        if (eaten) continue;
+
+                        // 미니언 터치 데미지 (파랑 동그라미 스킬)
+                        if (e1.team !== e2.team) {
+                            if (e1.isMinion && !e2.isMinion) e2.takeDamage(10);
+                            if (e2.isMinion && !e1.isMinion) e1.takeDamage(10);
+                        }
+
+                        // 물리적 반사
+                        resolveCollision(e1, e2);
+                    }
+                }
+            }
+
+            // 죽은 엔티티 정리
+            entities = entities.filter(e => !e.isDead);
+        }
+
+        function drawRender() {
+            ctx.clearRect(0, 0, width, height);
+            
+            // 배경
+            ctx.fillStyle = '#e8f0fe';
+            ctx.fillRect(0, 0, width, height);
+
+            // 레이저(블랙 스킬) 그리기
+            lasers.forEach(l => {
+                ctx.beginPath();
+                ctx.arc(l.x, l.y, l.radius, 0, Math.PI*2);
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+                ctx.fill();
+                // 꼬리 효과 (간단히 표현)
+                ctx.beginPath();
+                ctx.moveTo(l.x, l.y);
+                ctx.lineTo(l.x - l.vx*0.05, l.y - l.vy*0.05);
+                ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
+                ctx.lineWidth = l.radius * 2;
+                ctx.stroke();
+            });
+
+            // 캐릭터들 그리기
+            entities.forEach(e => e.draw(ctx));
+        }
+
+        function checkWinCondition() {
+            let p1Alive = entities.some(e => e.team === 1 && !e.isMinion);
+            let p2Alive = entities.some(e => e.team === 2 && !e.isMinion);
+
+            if (!p1Alive || !p2Alive) {
+                isPlaying = false;
+                gameOverLayer.style.display = 'flex';
+                
+                if (!p1Alive && !p2Alive) winnerText.innerText = "무승부!";
+                else if (p1Alive) winnerText.innerText = "Player 1 승리!";
+                else winnerText.innerText = "Player 2 승리!";
+            }
+        }
+
+        // 이벤트 리스너
+        startBtn.addEventListener('click', startGame);
+        backBtn.addEventListener('click', () => {
+            gameOverLayer.style.display = 'none';
+            uiLayer.style.display = 'flex';
+        });
+
+    </script>
+</body>
+</html>
